@@ -4,8 +4,9 @@ Image classification for industrial vision. One object, `RPCLASS`, with a few si
 for a number of epochs or to a time budget, and exported to ONNX for serving (TensorRT, ONNX Runtime, Triton). It is
 built the same way as RP-OD, its object-detection sibling.
 
-> **Version 0.1.2**: an `lt` run that still answers one class after its warmup starts over with a linear-probe head,
-> and nothing changes for the runs that learn (docs/EXPERIMENTS.md, 2026-11-16); the export checks are off by default.
+> **Version 0.1.3**: an `lt` exported at 1769 tokens or more (about 896 x 928) no longer gives NaN in a float16
+> TensorRT engine; the export folds the attention scale into the weights where its probes call for it and the
+> float16 check reports the case (docs/EXPERIMENTS.md, 2026-12-28). Such models need re-exporting to serve in float16.
 > The API can still change before 1.0. The design decisions:
 > `docs/DESIGN.md`. Every experiment and its numbers: `docs/EXPERIMENTS.md`.
 
@@ -14,7 +15,7 @@ built the same way as RP-OD, its object-detection sibling.
 Python 3.10 or newer, PyTorch 2.5 or newer.
 
 ```bash
-pip install "rpclass[export] @ git+https://github.com/rosepetal-ai/rosepetal-research-RP-CLASS@v0.1.2"
+pip install "rpclass[export] @ git+https://github.com/rosepetal-ai/rosepetal-research-RP-CLASS@v0.1.3"
 ```
 
 `[export]` adds ONNX and ONNX Runtime, which `model.export()` needs.

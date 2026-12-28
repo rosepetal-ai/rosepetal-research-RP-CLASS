@@ -3,6 +3,7 @@
 # See LICENSE for licensing terms and commercial inquiries.
 """A trained model out of its checkpoint: inspect, predict, export, and the export contract serving relies on."""
 import json
+import math
 
 import numpy as np
 import pytest
@@ -180,12 +181,88 @@ def test_a_vit_exports_its_attention_with_centred_keys(tmp_path, capsys, monkeyp
     E.export_onnx(net, 'lt', {0: 'a', 1: 'b', 2: 'c'}, [64, 64], tmp_path / 'centred', check=True)
     assert 'export parity check' not in capsys.readouterr().out
     assert eva.F is torch.nn.functional and [m.fused_attn for m in attention] == before
-    monkeypatch.setattr(E, '_float16_safe_attention', lambda net: contextlib.nullcontext())
+    monkeypatch.setattr(E, '_float16_safe_attention', lambda net, probe: contextlib.nullcontext())
     E.export_onnx(net, 'lt', {0: 'a', 1: 'b', 2: 'c'}, [64, 64], tmp_path / 'plain')
 
     def means(folder):
         return sum(n.op_type == 'ReduceMean' for n in onnx.load(tmp_path / folder / 'model.onnx').graph.node)
     assert len(attention) > 0 and means('centred') - means('plain') == len(attention)
+
+
+def _vit_with_large_logits(factor=200.0):
+    """A small DINOv3 ViT whose first attention has logits far past float16, as a trained lt's has."""
+    from rpclass.cfg.schema import Architecture
+    net = make_net(arch=Architecture('vit-s16-dinov3'))
+    attn = [m for m in net.modules() if type(m).__name__ == 'EvaAttention'][0]
+    dim = attn.qkv.out_features // 3
+    with torch.no_grad():
+        attn.qkv.weight[:2 * dim] *= factor
+    return net, attn
+
+
+def _attention_matmul_peaks(onnx_path, x):
+    """Largest |value| of every attention logits matmul (what a fused float16 kernel stores) of the ONNX on x."""
+    import onnx
+    model = onnx.load(onnx_path)
+    producer = {o: n for n in model.graph.node for o in n.output}
+    names = []
+    for n in model.graph.node:
+        if n.op_type == 'Softmax':
+            t = n.input[0]
+            while producer[t].op_type != 'MatMul':
+                t = producer[t].input[0]
+            names.append(t)
+    model.graph.output.extend(onnx.helper.make_empty_tensor_value_info(n) for n in names)
+    sess = ort.InferenceSession(model.SerializeToString(), providers=['CPUExecutionProvider'])
+    return [float(np.abs(v).max()) for v in sess.run(names, {'images': x})]
+
+
+def test_large_attention_logits_are_folded_into_the_weights(tmp_path, capsys):
+    """TensorRT's fused attention keeps the logits in float16 at long sequences, so an attention whose logits pass
+    LOGIT_LIMIT on the probe exports with its q and k weights divided by powers of two and the factor multiplied back
+    before the softmax: the ONNX gives PyTorch's answer, its logits fit, and the model itself is left as it was."""
+    import rpclass.engine.exporter as E
+    torch.manual_seed(0)
+    net, attn = _vit_with_large_logits()
+    before = attn.qkv.weight.clone()
+    x = torch.rand(1, 3, 64, 64)
+    E.export_onnx(net, 'lt', {0: 'a', 1: 'b', 2: 'c'}, [64, 64], tmp_path / 'e', check=True)
+    assert 'warning' not in capsys.readouterr().out
+    assert torch.equal(attn.qkv.weight, before)
+    peaks = _attention_matmul_peaks(str(tmp_path / 'e' / 'model.onnx'), x.numpy())
+    with torch.no_grad():
+        ref = E._shifted(net(x)).numpy()
+    got = ort.InferenceSession(str(tmp_path / 'e' / 'model.onnx'), providers=['CPUExecutionProvider']).run(None, {'images': x.numpy()})[0]
+    assert max(peaks) <= E.LOGIT_LIMIT and np.abs(got - ref).max() < 1e-3 * np.abs(ref).max()
+
+
+def test_folding_the_attention_scale_changes_nothing_but_the_logits():
+    """_fold_attention_scale: nothing under the limit; above it, powers of two in the q and k weights whose product
+    the restored logits multiply by, and the attention's output is the same."""
+    import rpclass.engine.exporter as E
+    net, attn = _vit_with_large_logits()
+    x = torch.rand(1, 5, attn.qkv.in_features)
+    with torch.no_grad(), E._float16_safe_attention(net, torch.rand(1, 3, 64, 64)) as centred:
+        pass   # the probe folded what needed folding; the net now carries divided weights
+    assert all(r == 1.0 or (r > 1 and math.log2(r).is_integer()) for r in centred.restore) and centred.restore[0] > 1
+    assert E._fold_attention_scale(attn, peak=E.FOLD_TARGET) == 1.0
+    plain = E._CentredKeys()
+    with torch.no_grad():
+        q, k, v = torch.randn(3, 1, 2, 5, 8).unbind(0)
+        k = k * 1000
+        folded = E._CentredKeys(restore=[64.0]).scaled_dot_product_attention(q / 8, k / 8, v)
+        assert torch.allclose(folded, plain.scaled_dot_product_attention(q, k, v), atol=1e-5)
+
+
+def test_attention_logits_past_the_limit_are_reported(trained_ckpt, tmp_path, capsys, monkeypatch):
+    """The float16 check flags a softmax input above LOGIT_LIMIT, where a float16 engine can give NaN, long before
+    65504: here the folding is switched off to leave such logits in the graph."""
+    import rpclass.engine.exporter as E
+    monkeypatch.setattr(E, '_fold_attention_scale', lambda attn, peak, limit=E.FOLD_TARGET: 1.0)
+    net, _ = _vit_with_large_logits()
+    E.export_onnx(net, 'lt', {0: 'a', 1: 'b', 2: 'c'}, [64, 64], tmp_path / 'e', check=True)
+    out = capsys.readouterr().out
+    assert 'exceed what float16 holds' in out and 'attention logits count from' in out
 
 
 def test_centred_keys_give_the_same_attention():

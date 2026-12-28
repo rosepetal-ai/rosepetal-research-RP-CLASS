@@ -79,8 +79,11 @@ for any classification dataset. Anomaly detection is out of scope.
   their scale (1e-3), not the probabilities (near uniform in an untrained network, they hide a broken graph) nor the
   predicted class (a near tie swaps it under rounding, RP-OD's problem). A second check runs the model once with every
   internal tensor exposed and warns when a value exceeds float16 (float16 engines are the usual choice for serving; the
-  DINOv3 ViT's attention does exceed it). Any failure of a check, ONNX Runtime's own errors included, prints a warning
-  and keeps the export. Since 0.1.2 both checks are off by default, as in RP-OD (`export(check=True)` runs them): the
+  DINOv3 ViT's attention does exceed it), or when an attention's logits exceed a quarter of it: TensorRT's fused
+  attention keeps them in float16 at long sequences and gave NaN from about twice float16's maximum (docs/EXPERIMENTS.md,
+  2026-12-28); since then the export divides the q and k weights of such an attention by powers of two and multiplies
+  the logits back before the softmax, exact, so that they stay small where the kernel holds them. Any failure of a
+  check, ONNX Runtime's own errors included, prints a warning and keeps the export. Since 0.1.2 both checks are off by default, as in RP-OD (`export(check=True)` runs them): the
   float16 check holds every internal tensor of one image at once, 1.4 GB for lt at 448 x 448 but 46 GB at 1024 x 2048,
   and a platform training at that size ran out of memory there after its training was done (docs/EXPERIMENTS.md,
   2026-11-16).

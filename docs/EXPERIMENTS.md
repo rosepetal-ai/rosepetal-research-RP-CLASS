@@ -21,6 +21,60 @@ Result: table.
 Conclusion: what it decides (DESIGN.md decision N), and what it does not show.
 ```
 
+## 2026-12-28 · An lt at 896 x 928 gives NaN in a float16 TensorRT engine; the attention scale goes into the weights
+
+Question: a trained lt (DINOv3 ViT-S/16, 896 x 928, 3253 tokens, two classes) served by the triton-inferencer in float16
+answered "nok" with confidence 0 for every image, while another lt (576 x 288, 653 tokens) did not. Both exports had
+their keys centred. Why, and can the export prevent it?
+
+Setup: the 896 x 928 checkpoint and 30 of its production images (1824 x 1760 PNG), the 576 x 288 model's ONNX, and the
+lt of 2026-12-28's parity bench (448 x 448, 106 images). Engines built by trtexec 10.9 with the node's arguments
+(`--fp16`, batch profile 1-16 or 1-4), RTX 5070 Ti; `--exportLayerInfo` for the kernels, intermediate tensors added as
+graph outputs to find the first NaN, and the same weights exported at 653, 1769, 2505 and 3253 tokens.
+
+Result:
+
+| what was looked at | 896 x 928 (fails) | 576 x 288 (works) |
+|---|---|---|
+| kernels of block 0 | identical: qkv gemm, RoPE + key centring kgen, `_gemm_mha_v2` fused attention, all in half | identical |
+| the key mean of block 0 in the float16 engine | finite, 664.5, as in float32 (the mean does not overflow) | - |
+| q, k, v entering the fused attention | finite (1949, 932, 100) | - |
+| its output P·V | NaN in 9213 of 19518 (query, head) rows: heads 0, 1 and 3 almost whole, 2, 4 and 5 none | finite |
+| largest logit of those heads / of the others, float32 | 1.5e5 to 7.2e5 / 6.7e4 to 1.2e5 | 6.4e5, no NaN |
+| same weights exported at 653 / 1769 / 2505 / 3253 tokens, float16 | 653 finite, 1769 and up NaN | - |
+| scale 1/8 on q and on k as graph nodes (logits ≤ 1.1e4), restored or not | NaN: the nodes are folded into the kernel | - |
+| the same 1/8 folded into the qkv weights, ×64 between matmul and softmax | finite, logits [-2.959, 0] = float32's | finite |
+| the same, with the softmax raised to a power after it instead (not fusable) | NaN | NaN |
+
+So TensorRT's fused attention keeps the matmul's logits in float16 at 1769 tokens and more and gives NaN from about
+1.3e5 (twice float16's maximum; the three heads above it are the three with NaN), while at 653 tokens it holds 6.4e5.
+A scale written as a node on q or k is moved into the kernel by the graph optimiser and changes nothing; written into
+the weights, the kernel receives small q and k, and the ×64 before the softmax, fused as the attention scale, is applied
+in float32: the result is exact in float32 (ONNX Runtime 0.0 apart from the original graph) and finite in float16.
+Softmax denominators were 1 in every NaN row (near one-hot attention), so an overflowing P·V accumulator was ruled out
+too, as was the key mean.
+
+The export now (rpclass/engine/exporter.py): one pass on four probes (noise, noise letterboxed into the pad value,
+black, white) measures each attention's largest logit; where it exceeds FOLD_TARGET (65504 / 32, probes underestimate a
+photo 7x: 1e5 on noise, 7e5 on this model's images) the q and k rows of qkv are divided by powers of two and
+_CentredKeys multiplies the logits back before the softmax. The float16 check reads the matmul's output against
+LOGIT_LIMIT (65504 / 4) and skips the restored tensor.
+
+Validation, float16 engines with the node's configs behind Triton, against predict() on the CPU:
+
+| model | before | after |
+|---|---|---|
+| 896 x 928 lt, 30 production images | 11 of 30 the same class, every answer "nok" at confidence 0 (NaN) | 30 of 30, largest probability difference 1.4e-4 |
+| 448 x 448 lt, 106 images | 104 of 106, the two flips at margins 0.004 and 0.010, largest difference 2.2e-2 | the same 104 of 106, 2.2e-2 |
+| 576 x 288 lt (ONNX only, same graph rewrite), 4 images against its float32 engine | logits up to 0.056 apart | up to 0.0013 apart |
+| 896 x 928 lt, GPU time at batch 1 | 7.6 ms | 8.6 ms (the fusion is kept; one more gemm epilogue) |
+
+Conclusion: the ViT's keys centred were not enough past about 1700 tokens; the scale folded into the weights is, and the
+export does it on its own where the probes call for it. Every lt exported before this (0.1.2 and earlier) at 1769 tokens
+or more needs re-exporting to serve in float16; smaller ones gain accuracy from it (the 576 x 288 one above) but did not
+fail. Not covered: the float16 check still runs on one random image, so a model whose logits only blow up on real
+images passes it quietly; the probes reduce that gap but do not close it.
+
 ## 2026-11-16 · lt starts over when it still answers one class; the export checks off by default
 
 Question: 0.1.1's probe start removed lt's stall at the majority class, but the public benchmark's lt rerun (v1.1,

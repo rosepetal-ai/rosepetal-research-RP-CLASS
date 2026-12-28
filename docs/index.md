@@ -28,14 +28,14 @@ r.name, r.conf, r.probs
 model.export()                                    # model.onnx + config.json
 ```
 
-The version described here is 0.1.2. The API can still change before 1.0.
+The version described here is 0.1.3. The API can still change before 1.0.
 
 ## Installation
 
 The package is installed from the GitHub repository, at a release tag:
 
 ```bash
-pip install "rpclass[export] @ git+https://github.com/rosepetal-ai/rosepetal-research-RP-CLASS@v0.1.2"
+pip install "rpclass[export] @ git+https://github.com/rosepetal-ai/rosepetal-research-RP-CLASS@v0.1.3"
 ```
 
 For development:
@@ -232,7 +232,7 @@ By default the export goes to a folder named after the checkpoint (`best_export`
 
 - The batch range for TensorRT, 1 to 16 images at the trained size, is written into the model's metadata (`rosepetal.trt_profiles`).
 - The scores are logits, not probabilities: a softmax gives the probabilities, and the class is the one at 0.
-- A transformer's attention is exported with its keys centred over the tokens, which leaves the answer unchanged and makes the attention logits smaller: without it a float16 TensorRT engine of `lt` gave NaN for every image, with it the same engine gives the model's answers ([Experiments](./EXPERIMENTS.md), 2026-11-09).
+- A transformer's attention is exported with its keys centred over the tokens, which leaves the answer unchanged and makes the attention logits smaller: without it a float16 TensorRT engine of `lt` gave NaN for every image, with it the same engine gives the model's answers ([Experiments](./EXPERIMENTS.md), 2026-11-09). An attention whose logits are still large on probe images has its q and k weights divided by powers of two, with the factor multiplied back before the softmax, also exact: TensorRT's fused attention holds the logits in float16 from about 1769 tokens, and an `lt` at 896 × 928 gave NaN in float16 until then ([Experiments](./EXPERIMENTS.md), 2026-12-28).
 - `config.json` holds the model name (`rpclass`), the task, the input shape, the maximum batch, the pre-processing (letterbox, padding 114, antialias, divide by 255) and the classes.
 - `check=True` runs two checks after the export: the ONNX Runtime logits against PyTorch's, and a search for values inside the model that float16 cannot hold. Both only warn and keep the export. They are off by default because the float16 check holds every internal tensor of one image in memory (46 GB for `lt` at 1024 × 2048).
 
