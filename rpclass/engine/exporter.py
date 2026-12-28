@@ -296,7 +296,9 @@ def fp16_overflows(onnx_path, x):
     names = [o.name for o in sess.get_outputs()]
     big = []
     for name, value in zip(names, sess.run(None, {'images': x.numpy()})):
-        top = float(np.abs(value).max()) if value.size else 0.0
+        # float16 holds inf: a -inf pad before a max-pool (HGNetv2's stem) is not an overflow
+        finite = value[np.isfinite(value)]
+        top = float(np.abs(finite).max()) if finite.size else 0.0
         if name not in scaled and top > (LOGIT_LIMIT if name in logits else FP16_MAX):
             big.append((name, top))
     return sorted(big, key=lambda t: -t[1])
